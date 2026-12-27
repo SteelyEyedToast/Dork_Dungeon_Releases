@@ -1,0 +1,64 @@
+name: mac-check
+# Checks, on real Macs, that an app packaged on Windows opens. Uses a small DUMMY app with no game content.
+on:
+  push:
+    branches: [mac-check]
+permissions:
+  contents: read
+jobs:
+  mac:
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the dummy app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download mac-check-dummy --repo "${{ github.repository }}" --dir w
+          sw_vers; uname -m; ls -la w
+      - name: Static check
+        run: python3 tools/check_mac_app.py w/dummy1-mac.zip
+      - name: The dmg mounts and the app copied from it is intact
+        run: |
+          set -eux
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/mnt" w/dummy1-mac.dmg
+          ls -la mnt; test -L mnt/Applications
+          mkdir from_dmg from_zip
+          cp -R mnt/*.app from_dmg/
+          hdiutil detach mnt
+          ditto -x -k w/dummy1-mac.zip from_zip
+          diff -r from_dmg from_zip
+          for d in from_dmg from_zip; do codesign --verify --deep --strict --verbose=2 $d/*.app; done
+      - name: Like a browser download (what Gatekeeper says)
+        run: |
+          cp -R from_dmg quarantined
+          xattr -w com.apple.quarantine "0083;00000000;Safari;" quarantined/*.app
+          spctl --assess --type execute -vv quarantined/*.app || true
+          xattr -cr quarantined/*.app
+          codesign --verify --deep --strict quarantined/*.app && echo "still valid after the xattr line in the instructions"
+      - name: Opens in a window through Finder's way of starting apps, and closes cleanly
+        run: |
+          set -x
+          for d in from_dmg from_zip; do
+            app="$(ls -d "$PWD"/$d/*.app)"
+            open -n "$app"; sleep 15
+            pgrep -lf "$app" || { echo "FAIL not running"; exit 1; }
+            screencapture -x shot_$d.png || true
+            pkill -f "$app"; sleep 2
+          done
+          cat "$HOME/Library/Application Support/DorkDungeonDummy/logs/godot.log" || true
+          ls ~/Library/Logs/DiagnosticReports | grep -i dork && exit 1 || true
+      - name: Updates itself from this repository's test channel
+        run: python3 tools/updater_live_rehearsal.py --work "$PWD/live" --stub w/dummy1-mac.zip --expect-build 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots-${{ matrix.os }}
+          path: |
+            shot_*.png
+            live/report.txt
